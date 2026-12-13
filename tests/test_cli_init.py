@@ -206,3 +206,121 @@ def test_t7_policy_loader_finds_provisioned_file(monkeypatch, tmp_path):
 
     policy = load_policy(cfg.policy_path)  # real loader (needs PyYAML)
     assert policy is not None
+
+
+# ------------------------------------------------------- T6-A (J-A4-F)
+
+
+def test_t6a_directory_target_errors(monkeypatch, tmp_path, capsys):
+    """T6-A: a directory at the target is an error, never valid config."""
+    monkeypatch.setenv("HBH_HOME", str(tmp_path / "home"))
+    cfg = load_config()
+    cfg.ensure_home()
+    target = Path(cfg.policy_path)
+    target.mkdir()  # directory squatting the policy path
+
+    # provisioning reports a clear error
+    with pytest.raises(ProvisioningError, match="directory"):
+        _provision_default_policy(cfg)
+
+    # hbh init exits non-zero with no misleading success output
+    rc = _cmd_init(None)
+    assert rc == 1
+    out = capsys.readouterr()
+    assert "default policy provisioning failed" in out.err
+    assert "directory" in out.err
+    assert "initialized" not in out.out
+    assert out.out == ""
+
+    # the directory is untouched and no temp files are left behind
+    assert target.is_dir()
+    leftovers = [p for p in target.parent.iterdir()
+                 if p.name != "default_policy.yaml"]
+    assert leftovers == []
+
+
+# ------------------------------------------------------- T6-B (J-A4-F)
+
+
+def test_t6b_regular_file_target_preserved(tmp_path):
+    """T6-B: a regular-file target keeps status 'exists' and identical bytes."""
+    cfg = load_config(hbhome=str(tmp_path / "home"))
+    cfg.ensure_home()
+    target = Path(cfg.policy_path)
+    custom = b"# user configuration v3\n"
+    target.write_bytes(custom)
+
+    assert _provision_default_policy(cfg) == "exists"
+    assert target.read_bytes() == custom
+    assert [p for p in target.parent.iterdir()
+            if p.name != "default_policy.yaml"] == []
+
+
+# ------------------------------------------------------- T6-C (J-A4-F)
+
+
+def test_t6c_broken_symlink_target_errors(tmp_path):
+    """T6-C: a broken symlink at the target is an explicit error, preserved."""
+    cfg = load_config(hbhome=str(tmp_path / "home"))
+    cfg.ensure_home()
+    target = Path(cfg.policy_path)
+    try:
+        target.symlink_to(tmp_path / "does-not-exist-target")
+    except (OSError, NotImplementedError) as e:  # pragma: no cover
+        pytest.skip(f"symlinks unsupported on this platform: {e}")
+
+    with pytest.raises(ProvisioningError, match="not a regular file"):
+        _provision_default_policy(cfg)
+
+    # symlink neither overwritten nor removed; no temp files left
+    assert target.is_symlink()
+    assert os.readlink(target) == str(tmp_path / "does-not-exist-target")
+    assert [p for p in target.parent.iterdir()
+            if p.name != "default_policy.yaml"] == []
+
+
+# ------------------------------------------------------- T6-D (J-A4-F)
+
+
+def test_t6d_race_directory_appears_after_check(monkeypatch, tmp_path):
+    """T6-D: target becomes a directory between check and link -> error."""
+    cfg = load_config(hbhome=str(tmp_path / "home"))
+    cfg.ensure_home()
+    target = Path(cfg.policy_path)
+    assert not target.exists()
+
+    orig_link = os.link
+
+    def racing_link(src, dst):
+        os.mkdir(dst)  # concurrent process wins with a DIRECTORY
+        return orig_link(src, dst)  # -> FileExistsError
+
+    monkeypatch.setattr(os, "link", racing_link)
+    with pytest.raises(ProvisioningError, match="directory"):
+        _provision_default_policy(cfg)
+
+    assert target.is_dir()  # not deleted, not overwritten
+    assert [p for p in target.parent.iterdir()
+            if p.name != "default_policy.yaml"] == []  # temp cleaned
+
+
+def test_t6d_race_file_appears_after_check(monkeypatch, tmp_path):
+    """T6-D: target becomes a regular file between check and link -> exists."""
+    cfg = load_config(hbhome=str(tmp_path / "home"))
+    cfg.ensure_home()
+    target = Path(cfg.policy_path)
+    other = b"# written by concurrent process\n"
+
+    orig_link = os.link
+
+    def racing_link(src, dst):
+        Path(dst).write_bytes(other)  # concurrent process wins with a FILE
+        return orig_link(src, dst)  # -> FileExistsError
+
+    monkeypatch.setattr(os, "link", racing_link)
+    assert _provision_default_policy(cfg) == "exists"
+
+    # concurrent file preserved byte-for-byte; no temp files left
+    assert target.read_bytes() == other
+    assert [p for p in target.parent.iterdir()
+            if p.name != "default_policy.yaml"] == []

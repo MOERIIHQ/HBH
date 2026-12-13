@@ -32,31 +32,78 @@ def _read_default_policy_resource() -> bytes:
     return resource_files("hbh").joinpath(*_DEFAULT_POLICY_RESOURCE).read_bytes()
 
 
+def _classify_policy_target(target: str) -> str:
+    """
+    Classify the policy target path (T6 correction, J-A4-F).
+
+    Returns one of:
+        "file"   - regular file, or symlink resolving to a regular file
+                   (consistent with core.policy.load_policy's is_file() check)
+        "dir"    - directory, including a symlink resolving to a directory
+        "other"  - name occupied by anything else (broken symlink, fifo, ...)
+        "absent" - name not present at all (follows symlinks; a broken
+                   symlink IS present via lexists and must not read absent,
+                   because os.link publication would fail with EEXIST)
+    """
+    if os.path.isdir(target):
+        return "dir"
+    if os.path.isfile(target):
+        return "file"
+    if os.path.lexists(target):
+        return "other"
+    return "absent"
+
+
+def _policy_target_error(target: str, state: str) -> "ProvisioningError":
+    """Build the explicit ProvisioningError for an invalid target state."""
+    if state == "dir":
+        return ProvisioningError(
+            f"policy target path is a directory, not a file: {target}"
+        )
+    if state == "other":
+        return ProvisioningError(
+            f"policy target path exists but is not a regular file: {target}"
+        )
+    # state == "absent" after a publication race: name changed under us
+    return ProvisioningError(
+        f"policy target path state changed concurrently: {target}"
+    )
+
+
 def _provision_default_policy(config) -> str:
     """
     Ensure the default policy exists at config.policy_path (M4 hybrid init).
 
     Atomic no-overwrite protocol:
-      1. fast path: target already exists -> user config preserved, no writes.
+      1. fast path: classify the target. A regular file -> user config
+         preserved, no writes ("exists"). A directory or any other
+         non-file occupant -> explicit ProvisioningError (never treated
+         as valid configuration, never deleted or modified).
       2. write resource bytes to a temp file in the TARGET directory,
          flush + fsync, close.
       3. publish via os.link(tmp, target): atomic, fails with FileExistsError
          if the target already exists (never overwrites, unlike os.replace).
-      4. if another process won the race, keep its target and discard ours.
+      4. if another process won the race, re-classify the target: a regular
+         file -> keep it ("exists"); a directory/other occupant -> explicit
+         error (no false success).
       5. the temp file is always removed (success, race, or failure).
 
     Returns:
         "created" - default policy written
         "exists"  - configuration already present, left byte-for-byte untouched
     Raises:
-        ProvisioningError: resource unavailable or publish failed; no empty
-        file is created and existing user configuration is never modified.
+        ProvisioningError: resource unavailable, invalid target path, or
+        publish failed; no empty file is created and existing user
+        configuration is never modified.
     """
     target = config.policy_path
     target_dir = os.path.dirname(target) or "."
 
-    if os.path.exists(target):
+    state = _classify_policy_target(target)
+    if state == "file":
         return "exists"
+    if state != "absent":
+        raise _policy_target_error(target, state)
 
     try:
         data = _read_default_policy_resource()
@@ -84,7 +131,12 @@ def _provision_default_policy(config) -> str:
         try:
             os.link(tmp, target)
         except FileExistsError:
-            return "exists"  # concurrent init won; preserve its target
+            # Concurrent process created the target after our fast-path
+            # check: re-classify instead of assuming a valid config file.
+            raced = _classify_policy_target(target)
+            if raced == "file":
+                return "exists"  # concurrent init won; preserve its target
+            raise _policy_target_error(target, raced) from None
         return "created"
     except OSError as e:
         raise ProvisioningError(
