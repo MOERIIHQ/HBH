@@ -27,3 +27,12 @@ addopts = "-v --ignore=tests/test_github_evidence_integration.py"
 # `hbh` IS the repository root package (contains __init__.py at top).
 # subpackages are cli/, core/, discovery/ under it.
 packages = ["hbh", "hbh.cli", "hbh.core", "hbh.discovery", "hbh.discovery.github"]
+
+# package_dir maps the `hbh` package to the repository root (".").
+[tool.setuptools.package-dir]
+hbh = "."
+
+# M4: ship the default policy as an in-package resource
+# (hbh/config/default_policy.yaml) so wheel/sdist installs can provision it.
+[tool.setuptools.package-data]
+hbh = ["config/default_policy.yaml"]
